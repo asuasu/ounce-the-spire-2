@@ -1,0 +1,44 @@
+diff --git a/spine-godot/SConstruct b/spine-godot/SConstruct
+index c69b1eb51..f775c05f2 100644
+--- a/spine-godot/SConstruct
++++ b/spine-godot/SConstruct
+@@ -118,6 +118,9 @@ if env["target"] in ["editor", "template_debug"]:
+         print("Not including class reference as we're targeting a pre-4.3 baseline.")
+ 
+-file = "lib{}{}{}".format(libname, env["suffix"], env["SHLIBSUFFIX"])
++if env["platform"] == "switch2":
++    file = "lib{}{}{}".format(libname, env["suffix"], env["LIBSUFFIX"])
++else:
++    file = "lib{}{}{}".format(libname, env["suffix"], env["SHLIBSUFFIX"])
+ filepath = ""
+ 
+ if env["platform"] == "macos" or env["platform"] == "ios":
+@@ -127,10 +130,10 @@ if env["platform"] == "macos" or env["platform"] == "ios":
+     env.Append(LINKFLAGS=["-Wl,-install_name,@rpath/{}{}".format(filepath, file)])
+ 
+ libraryfile = "bin/{}/{}{}".format(env["platform"], filepath, file)
+-library = env.SharedLibrary(
+-    libraryfile,
+-    source=sources,
+-)
++if env["platform"] == "switch2":
++    library = env.StaticLibrary(libraryfile, source=sources)
++else:
++    library = env.SharedLibrary(libraryfile, source=sources)
+ 
+ if env["platform"] == "macos" or env["platform"] == "ios":
+     plist_subst = {
+@@ -159,8 +166,11 @@ if env["platform"] == "macos" or env["platform"] == "ios":
+ 
+     env.Depends(library, plist)
+ 
+-copy = env.InstallAs("{}/{}".format(projectdir, libraryfile), library)
+-default_args = [library, copy]
++if env["platform"] == "switch2":
++    default_args = [library]
++else:
++    copy = env.InstallAs("{}/{}".format(projectdir, libraryfile), library)
++    default_args = [library, copy]
+ 
+ if env["platform"] == "macos" or env["platform"] == "ios":
+     copy_plist = env.InstallAs("{}/{}".format(projectdir, plist_file), plist_file)

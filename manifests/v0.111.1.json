@@ -1,0 +1,23 @@
+{
+  "game_version": "0.111.1",
+  "game_release_commit": "cc1f9462",
+  "pck_filename": "Slay the Spire 2.pck",
+  "pck_size": 1990468580,
+  "pck_sha256": "0eac21c4529acce805fac903d6c6bec58f36e27416674e57efcf0dfb05c53c7e",
+  "pck_format": 3,
+  "pck_files": 12451,
+  "engine_version": "4.5.1.m.14.mono.custom_build",
+  "megadot_version": "4.5.1-m.14",
+  "godot_commit": "f62fdbde15035c5576dad93e586201f4d41ef0cb",
+  "dotnet_version": "9.0.7",
+  "dotnet_commit": "3c298d9f00936d651cc47d221762474e25277672",
+  "sts2_sha256": "0dba5816282c6483d9305032acbe1a9be1e5e31b505421834ef7d1e786c19abf",
+  "godotsharp_version": "4.5.1",
+  "godotsharp_sha256": "0e4897ecdfb31456a97c7d8028dfb8d7dbdc632e2f73fc9b438d7b266a139289",
+  "spine_version": "4.2.03",
+  "native_extensions": [
+    "fmod",
+    "sentry",
+    "spine"
+  ]
+}
