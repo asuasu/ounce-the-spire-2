@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/sts2-icon.jpg" alt="Slay the Spire 2 icon" width="256">
+</p>
+
 # Slay the Spire 2 Switch 2 Homebrew Port
 
 Native Switch 2 homebrew port of **Slay the Spire 2 0.111.1 (Steam, macOS)**, built with **Godot**, **.NET CoreCLR**, and **ounce-devkit**.
