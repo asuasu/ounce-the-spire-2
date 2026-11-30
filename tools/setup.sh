@@ -38,7 +38,7 @@ fetch_repo dotnet-runtime https://github.com/asuasu/dotnet-runtime-ounce.git 107
 if [ "$(git -C "$WORK/dotnet-runtime" config --get core.sparseCheckout || true)" = "true" ]; then
     git -C "$WORK/dotnet-runtime" sparse-checkout add src/native/inc
 fi
-fetch_repo libounce https://github.com/asuasu/libounce.git 7507d569bd9983eea0e3661000a4f3fae65bcbc0
+fetch_repo libounce https://github.com/asuasu/libounce.git 086e0be5db43ac5aed79f0c1e359f823286ee82c
 fetch_repo spine-runtimes https://github.com/EsotericSoftware/spine-runtimes.git 5cb78e77d3711ddcd80c7bd043bb11cf70fcc88c
 fetch_repo godot-cpp https://github.com/godotengine/godot-cpp.git e83fd0904c13356ed1d4c3d09f8bb9132bdc6b77
 fetch_repo switch-tools https://github.com/switchbrew/switch-tools.git 22756068dd0ed6ff9734c59cb4f99ebd3f62555b
