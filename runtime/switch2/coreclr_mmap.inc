@@ -43,6 +43,15 @@ void *mmap(void *address, size_t length, int protection, int flags, int fd, off_
                 mutexUnlock(&coreclr_mappings_lock);
                 return MAP_FAILED;
             }
+        } else {
+            // A fixed anonymous map replaces the pages with zero-filled ones (Linux semantics).
+            // The GC (GCToOSInterface::VirtualDecommit) and the PAL (VirtualFree MEM_DECOMMIT)
+            // decommit this way, and both rely on recommitted pages reading as zero: the GC
+            // hands out memory above a region's "used" mark without clearing it. Our memory is
+            // always backed and commit (mprotect) is a no-op, so without this a recommitted page
+            // still held old objects, and a new object or array there (e.g. a ConcurrentDictionary
+            // bucket array on a reused large-object region) started with stale references.
+            memset(address, 0, length);
         }
         mutexUnlock(&coreclr_mappings_lock);
         return address;

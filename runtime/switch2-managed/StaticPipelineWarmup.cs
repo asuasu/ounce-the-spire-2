@@ -23,9 +23,12 @@ internal static class StaticPipelineWarmup
     private const string PackPath = "/switch/sts2/Slay the Spire 2.pck";
     private static readonly HashSet<ulong> SeenMaterials = new();
     private static Assembly? gameAssembly;
-    private static MethodInfo? unhandledInput;
-    private static MethodInfo? deckNotification;
-    private static MethodInfo? mapNotification;
+    // NInputManager whose unhandled input is switched off during the warm-up or startup stage,
+    // and its previous state. Switched per node rather than by redirecting _UnhandledInput: a
+    // redirect would have to be undone afterwards, which tiered compilation makes fragile.
+    private static NInputManager? suppressedInput;
+    private static bool inputWasProcessed;
+    private static bool keyInputWasProcessed;
     private static SceneTree? tree;
     private static CanvasLayer? overlay;
     private static CanvasLayer? loadingOverlay;
@@ -36,7 +39,6 @@ internal static class StaticPipelineWarmup
     private static Node? warmRoot;
     private static string expectedManifest = "";
     private static string currentPath = "";
-    private static bool traceCurrentResource;
     private static int renderedBatches;
 
     internal static void Initialize(Assembly assembly)
@@ -50,10 +52,24 @@ internal static class StaticPipelineWarmup
         Console.WriteLine("STS2 WARMUP: static pipeline warm-up initialized");
     }
 
+    // Main-thread time spent loading resources before a frame is let through.
+    private const int FrameBudgetMs = 12;
+    // Main-thread time spent compiling in the startup JIT stage before a frame is let through:
+    // with 12 ms slices about half of the stage went to drawing the overlay.
+    private const int JitFrameBudgetMs = 50;
+    // Resources between forced collections of the warm-up's garbage.
+    private const int ReleaseEvery = 128;
+
+    private static bool essentialCompiled;
+
     private static async Task LoadCommonAndWarmup()
     {
         // The first point after bootstrap where Godot APIs are usable.
         PipelineStallLog.Initialize();
+        TransitionGc.Attach();
+        // Redirects a GodotSharp method, whose class constructor calls into the engine: not
+        // possible from the bootstrap.
+        CharFxEnvCache.Initialize();
         try
         {
             Type preload = gameAssembly!.GetType("MegaCrit.Sts2.Core.Assets.PreloadManager")!;
@@ -116,21 +132,14 @@ internal static class StaticPipelineWarmup
             Type type = session.GetType();
             FieldInfo loadedField = type.GetField("_totalLoaded", BindingFlags.NonPublic | BindingFlags.Instance)!;
             FieldInfo queueField = type.GetField("_toLoad", BindingFlags.NonPublic | BindingFlags.Instance)!;
-            FieldInfo activeField = type.GetField("_loading", BindingFlags.NonPublic | BindingFlags.Instance)!;
-            FieldInfo finalizingField = type.GetField("_finalizing", BindingFlags.NonPublic | BindingFlags.Instance)!;
             FieldInfo vfxField = type.GetField("_vfxScenes", BindingFlags.NonPublic | BindingFlags.Instance)!;
-            FieldInfo currentVfxField = type.GetField("_currentVfxPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
             PropertyInfo completedProperty = type.GetProperty("IsCompleted")!;
             int total = (int)queueField.GetValue(session)!.GetType().GetProperty("Count")!.GetValue(queueField.GetValue(session)!)! +
                 (int)vfxField.GetValue(session)!.GetType().GetProperty("Count")!.GetValue(vfxField.GetValue(session)!)!;
             while (!(bool)completedProperty.GetValue(session)!)
             {
                 int loaded = (int)loadedField.GetValue(session)!;
-                int active = (int)activeField.GetValue(session)!.GetType().GetProperty("Count")!.GetValue(activeField.GetValue(session)!)! +
-                    (int)finalizingField.GetValue(session)!.GetType().GetProperty("Count")!.GetValue(finalizingField.GetValue(session)!)!;
-                int vfx = (int)vfxField.GetValue(session)!.GetType().GetProperty("Count")!.GetValue(vfxField.GetValue(session)!)!;
-                string current = (string?)currentVfxField.GetValue(session) ?? "";
-                loadingStatusLabel.Text = $"Loading game assets...\n{loaded}/{total} resources\nactive={active} vfx={vfx}\n{current}";
+                loadingStatusLabel.Text = $"Loading game assets...\n{loaded}/{total} resources";
                 await progressTree.ToSignal(progressTree, SceneTree.SignalName.ProcessFrame);
             }
             loadingOverlay.GetParent()?.RemoveChild(loadingOverlay);
@@ -155,7 +164,66 @@ internal static class StaticPipelineWarmup
     {
         MethodInfo wait = session.GetType().GetMethod("WaitForCompletion", BindingFlags.Public | BindingFlags.Instance)!;
         await (Task)wait.Invoke(session, null)!;
-        await Run();
+        try
+        {
+            await Run();
+        }
+        finally
+        {
+            // Common is loaded and the pipeline warm-up is done: compile the essential game code
+            // now, before the main menu takes input.
+            await CompileEssentialCode();
+        }
+    }
+
+    // Startup stage: the essential JIT pack on the main thread behind its own overlay, in
+    // FrameBudgetMs slices so the counter keeps moving. See JitPrewarm.
+    private static async Task CompileEssentialCode()
+    {
+        // Once per launch: Common loads again when a run returns to the main menu, and the code
+        // is already compiled then (the second pass only re-checked it, 4.7 s).
+        if (essentialCompiled || !JitPrewarm.StartupEnabled)
+            return;
+        essentialCompiled = true;
+        JitPrewarm.Pass pass;
+        try
+        {
+            pass = JitPrewarm.CreateStartupPass();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"STS2 PREWARM: startup pack unreadable: {ex}");
+            return;
+        }
+        if (pass.Total == 0)
+            return;
+        tree = (SceneTree)Engine.GetMainLoop();
+        PipelineStallLog.Suspend(true, "startup JIT stage");
+        try
+        {
+            SuppressControllerInput();
+            CreateOverlay("Compiling game code...");
+            var budget = System.Diagnostics.Stopwatch.StartNew();
+            foreach (bool _ in pass.Steps())
+            {
+                if (budget.ElapsedMilliseconds >= JitFrameBudgetMs)
+                {
+                    UpdateLabel($"Compiling game code...\n{pass.Processed}/{pass.Total} methods");
+                    await RenderFrame();
+                    budget.Restart();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"STS2 PREWARM: startup stage stopped: {ex}");
+        }
+        finally
+        {
+            JitPrewarm.Finish(pass);
+            Cleanup();
+            PipelineStallLog.Suspend(false, pass.Summary);
+        }
     }
 
     private static object GetStaticValue(Type type, string name)
@@ -186,8 +254,6 @@ internal static class StaticPipelineWarmup
         tree = (SceneTree)Engine.GetMainLoop();
         PipelineStallLog.Suspend(true, "static pipeline warm-up");
         SuppressControllerInput();
-        SuppressDeckNotification();
-        SuppressMapNotification();
         CreateOverlay();
         // The engine saves the PSO cache only at safe points, not while pipelines are created.
         // The end of the scan is one: ask for a save of the complete cache then.
@@ -203,15 +269,24 @@ internal static class StaticPipelineWarmup
             List<string> paths = EnumerateResources().OrderBy(path => path, StringComparer.Ordinal).ToList();
             Console.WriteLine($"STS2 WARMUP: candidate resources={paths.Count}");
             int completed = 0;
+            // Load resources until FrameBudgetMs has passed in this frame, then let a frame run.
+            // Each resource used to cost at least one frame, and a forced collection ran every 16;
+            // the real pipeline work is the batch draw in RenderPending, which keeps its frames.
+            var budget = System.Diagnostics.Stopwatch.StartNew();
+            ulong budgetFrame = Engine.GetProcessFrames();
             foreach (string path in paths)
             {
                 currentPath = path;
-                traceCurrentResource = path.StartsWith("res://scenes/debug/", StringComparison.Ordinal) ||
-                    path.Equals("res://scenes/game.tscn", StringComparison.Ordinal);
                 Console.WriteLine($"STS2 WARMUP: begin path={path}");
                 await WarmResource(path);
                 completed++;
-                if (completed % 16 == 0)
+                if (Engine.GetProcessFrames() != budgetFrame)
+                {
+                    // WarmResource waited for a batch draw: the budget starts again in this frame.
+                    budgetFrame = Engine.GetProcessFrames();
+                    budget.Restart();
+                }
+                if (completed % ReleaseEvery == 0)
                 {
                     ReleaseManagedReferences();
                     int batches = renderedBatches;
@@ -220,9 +295,15 @@ internal static class StaticPipelineWarmup
                     long nodes = (long)Performance.GetMonitor(Performance.Monitor.ObjectNodeCount);
                     Console.WriteLine($"STS2 WARMUP: progress={completed}/{paths.Count} batches={batches} objects={objects} resources={resources} nodes={nodes} managed={GC.GetTotalMemory(false)}");
                 }
-                await RenderFrame();
-                UpdateLabel($"Warming up graphics pipelines...\n{completed}/{paths.Count} resources\n{path}");
+                if (budget.ElapsedMilliseconds >= FrameBudgetMs)
+                {
+                    UpdateLabel($"Warming up graphics pipelines...\n{completed}/{paths.Count} resources");
+                    await RenderFrame();
+                    budgetFrame = Engine.GetProcessFrames();
+                    budget.Restart();
+                }
             }
+            UpdateLabel($"Warming up graphics pipelines...\n{completed}/{paths.Count} resources");
             await RenderPending();
             UpdateLabel("Validating memory cleanup...");
             ReleaseViewport();
@@ -377,21 +458,13 @@ internal static class StaticPipelineWarmup
                 return;
             }
             using PackedScene? scene = ResourceLoader.Load<PackedScene>(path);
-            if (traceCurrentResource)
-                Console.WriteLine($"STS2 WARMUP: trace scene loaded path={currentPath}");
             if (scene == null)
                 return;
             Node? instance = scene.Instantiate();
-            if (traceCurrentResource)
-                Console.WriteLine($"STS2 WARMUP: trace scene instantiated path={currentPath}");
             if (instance == null)
                 return;
             await CollectMaterials(instance);
-            if (traceCurrentResource)
-                Console.WriteLine($"STS2 WARMUP: trace materials collected path={currentPath} batches={renderedBatches}");
             FreeScene(instance, "");
-            if (traceCurrentResource)
-                Console.WriteLine($"STS2 WARMUP: trace scene freed path={currentPath}");
         }
         catch (Exception ex)
         {
@@ -404,8 +477,18 @@ internal static class StaticPipelineWarmup
         string nodePath = path + "/" + node.Name;
         foreach (Node child in GetWarmupChildren(node))
             FreeScene(child, nodePath);
-        if (traceCurrentResource)
-            Console.WriteLine($"STS2 WARMUP: trace freeing node={nodePath} type={node.GetType().Name}");
+        if (node is NTopBarDeckButton or NMapScreen)
+        {
+            // Their _Notification(PREDELETE) dereferences state that only exists in a run (an
+            // unset _pile; RunManager's MapSelectionSynchronizer). Detaching the C# script first
+            // disposes it without that notification; the plain node is then freed. No redirect of
+            // both methods for the warm-up, which would have to be undone afterwards.
+            ulong id = node.GetInstanceId();
+            node.SetScript(new Variant());
+            if (GodotObject.InstanceFromId(id) is Node plain)
+                plain.Free();
+            return;
+        }
         node.Free();
     }
 
@@ -466,8 +549,6 @@ internal static class StaticPipelineWarmup
             return;
         CreateTestObject(material);
         renderedBatches++;
-        if (traceCurrentResource && renderedBatches % 8 == 0)
-            Console.WriteLine($"STS2 WARMUP: trace batch={renderedBatches} node={source?.Name} type={material.GetType().Name} material={material.ResourcePath}");
         if (warmRoot!.GetChildCount() >= 32)
             await RenderPending();
     }
@@ -610,42 +691,17 @@ internal static class StaticPipelineWarmup
 
     private static void SuppressControllerInput()
     {
-        Type inputManager = gameAssembly!.GetType("MegaCrit.Sts2.Core.Nodes.CommonUi.NInputManager")!;
-        unhandledInput = inputManager.GetMethod("_UnhandledInput", BindingFlags.Public | BindingFlags.Instance)!;
-        MethodInfo target = typeof(StaticPipelineWarmup).GetMethod(nameof(SuppressUnhandledInput),
-            BindingFlags.NonPublic | BindingFlags.Static)!;
-        Bootstrap.Redirect(unhandledInput, target);
+        NInputManager? manager = NGame.Instance?.InputManager;
+        if (manager == null || !GodotObject.IsInstanceValid(manager) || suppressedInput != null)
+            return;
+        suppressedInput = manager;
+        inputWasProcessed = manager.IsProcessingUnhandledInput();
+        keyInputWasProcessed = manager.IsProcessingUnhandledKeyInput();
+        manager.SetProcessUnhandledInput(false);
+        manager.SetProcessUnhandledKeyInput(false);
     }
 
-    private static void SuppressUnhandledInput(NInputManager manager, InputEvent inputEvent)
-    {
-    }
-
-    private static void SuppressDeckNotification()
-    {
-        deckNotification = typeof(NTopBarDeckButton).GetMethod("_Notification", BindingFlags.Public | BindingFlags.Instance)!;
-        MethodInfo target = typeof(StaticPipelineWarmup).GetMethod(nameof(SkipDeckNotification),
-            BindingFlags.NonPublic | BindingFlags.Static)!;
-        Bootstrap.Redirect(deckNotification, target);
-    }
-
-    private static void SkipDeckNotification(NTopBarDeckButton button, int what)
-    {
-    }
-
-    private static void SuppressMapNotification()
-    {
-        mapNotification = typeof(NMapScreen).GetMethod("_Notification", BindingFlags.Public | BindingFlags.Instance)!;
-        MethodInfo target = typeof(StaticPipelineWarmup).GetMethod(nameof(SkipMapNotification),
-            BindingFlags.NonPublic | BindingFlags.Static)!;
-        Bootstrap.Redirect(mapNotification, target);
-    }
-
-    private static void SkipMapNotification(NMapScreen screen, int what)
-    {
-    }
-
-    private static void CreateOverlay()
+    private static void CreateOverlay(string text = "Warming up graphics pipelines...")
     {
         previousFocus = tree!.Root.GuiGetFocusOwner();
         Console.WriteLine($"STS2 WARMUP: previous focus={previousFocus?.Name.ToString() ?? "none"}");
@@ -667,7 +723,7 @@ internal static class StaticPipelineWarmup
             Size = new Vector2(760, 200),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Text = "Warming up graphics pipelines...\nThis runs once for this build.",
+            Text = text,
         };
         panel.AddChild(statusLabel);
     }
@@ -694,41 +750,14 @@ internal static class StaticPipelineWarmup
 
     private static void Cleanup()
     {
-        if (unhandledInput != null)
+        if (suppressedInput != null)
         {
-            try
+            if (GodotObject.IsInstanceValid(suppressedInput))
             {
-                Bootstrap.Restore(unhandledInput);
+                suppressedInput.SetProcessUnhandledInput(inputWasProcessed);
+                suppressedInput.SetProcessUnhandledKeyInput(keyInputWasProcessed);
             }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"STS2 WARMUP: input restore failed: {ex}");
-            }
-            unhandledInput = null;
-        }
-        if (deckNotification != null)
-        {
-            try
-            {
-                Bootstrap.Restore(deckNotification);
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"STS2 WARMUP: deck notification restore failed: {ex}");
-            }
-            deckNotification = null;
-        }
-        if (mapNotification != null)
-        {
-            try
-            {
-                Bootstrap.Restore(mapNotification);
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"STS2 WARMUP: map notification restore failed: {ex}");
-            }
-            mapNotification = null;
+            suppressedInput = null;
         }
         ReleaseViewport();
         if (overlay != null)
@@ -769,7 +798,6 @@ internal static class StaticPipelineWarmup
         statusLabel = null;
         tree = null;
         currentPath = "";
-        traceCurrentResource = false;
         SeenMaterials.Clear();
         renderedBatches = 0;
         Console.WriteLine("STS2 WARMUP: controller input restored");

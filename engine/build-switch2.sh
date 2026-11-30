@@ -5,7 +5,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 GODOT_SOURCE=${GODOT_SOURCE:-$ROOT/work/godot}
 TARGET=${TARGET:-template_release}
 JOBS=${JOBS:-$(nproc)}
-EXPECTED_GODOT=6486d3e81e23b127e6cc0cf1ae34e78e8fc1d404
+EXPECTED_GODOT=e56ba711de7ee3c1c7b2daebd4552da03ebe64cb
 if [ "$(git -C "$GODOT_SOURCE" rev-parse HEAD)" != "$EXPECTED_GODOT" ]; then
     echo "Godot checkout is not at the required $EXPECTED_GODOT fork commit" >&2
     exit 1

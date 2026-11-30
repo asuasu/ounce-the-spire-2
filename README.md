@@ -59,6 +59,8 @@ The final layout is:
 
 Launch **STS2** through kaiHEN's hbmenu.
 
+Quitting the game ends its process and returns to the HOME menu, so launch the title again for the next session. Returning to hbmenu in the same process would be friendlier, but the .NET runtime leaves threads behind that make a second launch in that process hang at startup. `[compat] exit_to_home=false` in `/switch/sts2/override.cfg` restores the hbmenu return.
+
 ## Full build
 
 ### 1. Prerequisites
@@ -145,6 +147,26 @@ This switch controls `native-game.log`, `godot-cleanup.log`, `lifecycle.log`, `e
 Crash reports always use the console's `erpt:r` service and are written to `crash.log`, including when ordinary logging is disabled. The `running` marker used to detect an unclean previous run is always active as well. Delete `crash.log` before a test launch.
 
 A previous crash is reported on the **next** launch, so an extra launch is required to distinguish a crash from a stall. `crash_kaihen` recovery is only for kaiHEN crashes, never for an application crash or stall.
+
+### Crash trail (optional, needs memkeeper)
+
+On retail firmware a crashed game runs no code of its own after the fault, so `crash.log` only says *that* it died, not where. The [kaihen-memkeeper](https://github.com/asuasu/kaihen-memkeeper) plugin fills that gap. The game shares a 1 MiB block of memory with it, and when the game dies without releasing the block, memkeeper writes it to the SD card.
+
+- **Install:** build memkeeper (see its README), copy `memkeeper.nso` to `/kaihen/plugins/` and reinject kaiHEN. Nothing else is needed. Without the plugin the game runs normally and the trail stays off.
+- **What it records:** the last main-thread C# calls (Godot callbacks, delegates, awaits, async continuations) with timing, screen changes and startup stages, recent JIT compiles on all threads, recent GCs and other runtime suspensions, and any fatal runtime error.
+- **After a crash:** copy `/switch/memkeeper/sts2/crash-trail.bin` (the one before it is `crash-trail.1.bin`) and decode it:
+
+  ```bash
+  python3 tools/crash_trail.py crash-trail.bin
+  ```
+
+  memkeeper's own log is `/switch/memkeeper/memkeeper.log`. A launch shows `sts2 pid=…: registered 1048576 bytes`, and a clean exit shows `released`.
+- **Heap verification:** for hunting suspected GC corruption, set the following in `override.cfg`. The GC then checks the whole managed heap around every collection and stops at the first bad reference, which the trail shows as a fatal error during a GC. It makes every collection slower.
+
+  ```ini
+  [diagnostics]
+  heap_verify=true
+  ```
 
 ## Graphics-pipeline cache
 

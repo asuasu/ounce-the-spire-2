@@ -3,7 +3,12 @@
     <TargetFramework>net9.0</TargetFramework>
     <AssemblyName>Switch2Compat</AssemblyName>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- Built by tools/jitpack; see JitPrewarm.cs. -->
+    <EmbeddedResource Include="jit-essential.txt" LogicalName="Switch2Compat.jit-essential.txt" />
+  </ItemGroup>
   <ItemGroup>
     <Reference Include="sts2">
       <HintPath>../../game/SlayTheSpire2.app/Contents/Resources/data_sts2_macos_arm64/sts2.dll</HintPath>

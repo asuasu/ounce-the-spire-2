@@ -39,12 +39,10 @@ internal static class MainMenuLoadingFix
             PreloadManager.Cache.UnloadAssets(loaded.Except(required));
             foreach (string path in needed)
             {
-                Console.WriteLine($"STS2 STARTUP: synchronous load begin path={path}");
                 Resource? resource = ResourceLoader.Load<Resource>(path);
                 if (resource == null)
                     throw new InvalidOperationException($"Could not load MainMenuEssentials resource: {path}");
                 PreloadManager.Cache.SetAsset(path, resource);
-                Console.WriteLine($"STS2 STARTUP: synchronous load end path={path} elapsed_ms={stopwatch.ElapsedMilliseconds}");
             }
         }
         finally

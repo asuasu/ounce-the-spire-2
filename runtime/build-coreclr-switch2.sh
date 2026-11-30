@@ -3,7 +3,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 RUNTIME_SOURCE=${RUNTIME_SOURCE:-$ROOT/work/dotnet-runtime}
-EXPECTED_RUNTIME=fa9db0ffa7435ab38c782f62c63b59c7daec4b59
+EXPECTED_RUNTIME=d68097cdd2f7d6baf21da89523f998c45b2e515d
 if [ "$(git -C "$RUNTIME_SOURCE" rev-parse HEAD)" != "$EXPECTED_RUNTIME" ]; then
     echo "CoreCLR checkout is not at the required $EXPECTED_RUNTIME fork commit" >&2
     exit 1

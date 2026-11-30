@@ -35,12 +35,14 @@ namespace Switch2Compat;
 // the staged bytes to RO, which copies them into the executable mapping (an IPC request).
 // map+N/<ms> is getting the writable staging for such a write; new+N/<ms> new code
 // reservations. These run inside JIT compiles and in stub and precode updates around them.
-// jit, ee and gen count the main thread only (the one whose compiles stall frames); the
-// summary's jit-all-threads adds background tier-1 recompiles. After jit+N/<ms>, ee=<ms> is the time the JIT spent in callbacks into the runtime (type
-// loading, token resolution, method/class queries, code allocation) and gen=<ms> the JIT's own
-// work (import, optimization, code generation); jit time not in either is the runtime's work
-// around the compile (IL lookup, code publication, bookkeeping). Each summary is followed by a
-// "jit-ee top" line: the callbacks that took the most time that minute, as name=ms/calls.
+// jit counts the main thread only (the one whose compiles stall frames); the summary's
+// jit-all-threads adds background tier-1 recompiles.
+// cs=<ms> is time the main thread spent in C# called from Godot (script methods, notifications,
+// signal delegates, await continuations), outermost calls only; the rest of the frame is native.
+// del=<objects>/<ms>/cs<ms> is the delete queue (queue_free) flushed in the frame: objects freed,
+// flush time and the C# part of it. alloc=<KB> is managed memory allocated in the frame. Long
+// frames end with "cs-top:", the C# entries with the most time in the frame, as
+// Class.Method=ms/calls (calls without a class are Godot's other managed callbacks).
 // A "screen=" line is written when the game's root scene, room or capstone screen changes.
 internal static class PipelineStallLog
 {
@@ -82,7 +84,6 @@ internal static class PipelineStallLog
     private static Snapshot last;
 
     // Root scene, room and capstone screen last reported.
-    private static FieldInfo? roomContainerField;
     private static bool contextBroken;
     private static object? lastRoot, lastRoom, lastScreen;
 
@@ -116,16 +117,23 @@ internal static class PipelineStallLog
         public ulong PublishCount, PublishTicks, PublishBytes;
         public ulong MapCount, MapTicks;
         public ulong CreateCount, CreateTicks;
-        public ulong CompileTicks, EeTicks;
+        public ulong CsTicks, DeleteObjects, DeleteTicks, DeleteCsTicks;
+        public long Allocated;
     }
 
-    // switch2_jit_split layout: frequency, compiles, compileMethod ticks, EE calls, EE ticks.
-    private static readonly ulong[] SplitValues = new ulong[8];
+    // switch2_cs_stats layout; see the engine's gd_mono_cache.cpp.
+    private static readonly ulong[] CsValues = new ulong[7];
+    private static readonly byte[] CsTopBuffer = new byte[2048];
+    private static bool csAvailable = true;
+    private static bool csFrameFinished;
+    private static double csTickMs;
+    private static ulong summaryCsTicks, summaryDeleteTicks, summaryDeleteCsTicks, summaryDeleteObjects;
+    private static long summaryAllocated;
+
+    // switch2_jit_split layout: frequency, compiles, compileMethod ticks, main-thread compiles and
+    // ticks. Read only so the runtime knows the main thread (JitRecorder's compiles).
+    private static readonly ulong[] SplitValues = new ulong[5];
     private static bool splitAvailable = true;
-    private static double splitTickMs;
-    private static ulong summaryCompileTicks, summaryEeTicks;
-    private static ulong[]? apiCalls, apiTicks, lastApiCalls, lastApiTicks;
-    private static string[]? apiNames;
 
     // switch2_jit_stats layout; see coreclr_doublemapping.cpp.
     private static readonly ulong[] JitValues = new ulong[18];
@@ -164,12 +172,16 @@ internal static class PipelineStallLog
             return;
         }
         Attach();
+        CsProfiler.Enable();
+        JitRecorder.Enable();
         Console.WriteLine("STS2 STALLS: pipeline stall log enabled");
     }
 
     // The static warm-up compiles thousands of pipelines on purpose; it logs only its total.
     internal static void Suspend(bool value, string reason)
     {
+        // Startup stages go to the crash trail whether or not the stall log is on.
+        CrashTrail.Note((value ? "begin " : "end ") + reason);
         if (!Enabled || suspended == value)
             return;
         suspended = value;
@@ -189,8 +201,7 @@ internal static class PipelineStallLog
             return;
         }
         attached = true;
-        roomContainerField = typeof(NRun).GetField("_roomContainer", BindingFlags.Instance | BindingFlags.NonPublic);
-        if (roomContainerField == null)
+        if (!GameScreens.RoomsAvailable)
             Console.Error.WriteLine("STS2 STALLS: NRun._roomContainer not found; rooms not reported");
         ReadCounts(Counts);
         psoSaves = Bootstrap.PipelineCacheSaves();
@@ -225,20 +236,25 @@ internal static class PipelineStallLog
         ReadCounts(Current);
         uint saves = Bootstrap.PipelineCacheSaves();
         Snapshot snap = TakeSnapshot();
+        csFrameFinished = false;
         if (!suspended)
         {
             ReportContext(now);
             LogFrame(now, start, frameUsec, saves, snap);
         }
+        if (!csFrameFinished)
+            FinishCsFrame(null);
         Array.Copy(Current, Counts, Counts.Length);
         psoSaves = saves;
         last = snap;
         preDrawUsec = postDrawUsec = physicsUsec = 0;
 
+        JitRecorder.Drain(now, frame);
         if (now - lastFlushUsec >= 1_000_000)
         {
             lastFlushUsec = now;
             Flush();
+            JitRecorder.Flush();
         }
     }
 
@@ -288,8 +304,11 @@ internal static class PipelineStallLog
         summaryPublishBytes += snap.PublishBytes - last.PublishBytes;
         summaryMaps += snap.MapCount - last.MapCount;
         summaryMapTicks += snap.MapTicks - last.MapTicks;
-        summaryCompileTicks += snap.CompileTicks - last.CompileTicks;
-        summaryEeTicks += snap.EeTicks - last.EeTicks;
+        summaryCsTicks += snap.CsTicks - last.CsTicks;
+        summaryDeleteTicks += snap.DeleteTicks - last.DeleteTicks;
+        summaryDeleteCsTicks += snap.DeleteCsTicks - last.DeleteCsTicks;
+        summaryDeleteObjects += snap.DeleteObjects - last.DeleteObjects;
+        summaryAllocated += snap.Allocated - last.Allocated;
         if (isLong)
         {
             summaryLongFrames++;
@@ -317,15 +336,19 @@ internal static class PipelineStallLog
             if (jitMethods > 0)
             {
                 line.Append($" jit+{jitMethods}/{jitMs:F1}");
-                if (splitAvailable)
-                {
-                    ulong ee = snap.EeTicks - last.EeTicks;
-                    ulong compile = snap.CompileTicks - last.CompileTicks;
-                    line.Append($" ee={ee * splitTickMs:F1} gen={(compile > ee ? compile - ee : 0) * splitTickMs:F1}");
-                }
             }
             if (gcGen >= 0)
                 line.Append($" gc{gcGen}/{gcMs:F1}");
+            if (csAvailable)
+            {
+                line.Append($" cs={(snap.CsTicks - last.CsTicks) * csTickMs:F1}");
+                ulong deleted = snap.DeleteObjects - last.DeleteObjects;
+                if (deleted > 0)
+                    line.Append($" del={deleted}/{(snap.DeleteTicks - last.DeleteTicks) * csTickMs:F1}/cs{(snap.DeleteCsTicks - last.DeleteCsTicks) * csTickMs:F1}");
+            }
+            long allocated = snap.Allocated - last.Allocated;
+            if (allocated >= 1024)
+                line.Append($" alloc={allocated / 1024}KB");
             AppendDelta(line, "nodes", snap.Nodes - last.Nodes);
             AppendDelta(line, "res", snap.Resources - last.Resources);
             long texDelta = snap.TextureBytes - last.TextureBytes;
@@ -340,6 +363,8 @@ internal static class PipelineStallLog
                 line.Append($" new+{creates}/{(snap.CreateTicks - last.CreateTicks) * tickMs:F1}");
             if (Math.Abs(texDelta) >= 64 * 1024)
                 line.Append($" tex{(texDelta > 0 ? "+" : "")}{texDelta / (1024.0 * 1024.0):F1}MB");
+            FinishCsFrame(isLong ? line : null);
+            csFrameFinished = true;
             Add(line.ToString());
         }
 
@@ -353,11 +378,10 @@ internal static class PipelineStallLog
                     ? $" pub={summaryPublishes}/{summaryPublishTicks * tickMs:F0}ms/{summaryPublishBytes / (1024.0 * 1024.0):F1}MB" +
                       $" map={summaryMaps}/{summaryMapTicks * tickMs:F0}ms largest-pub={largestPublish / 1024}KB mappings={liveMappings}"
                     : "") +
-                (splitAvailable
-                    ? $" jit-split compile={summaryCompileTicks * splitTickMs:F0}ms ee={summaryEeTicks * splitTickMs:F0}ms" +
-                      $" gen={(summaryCompileTicks > summaryEeTicks ? summaryCompileTicks - summaryEeTicks : 0) * splitTickMs:F0}ms"
-                    : ""));
-            AddTopCallbacks(now);
+                (csAvailable
+                    ? $" cs={summaryCsTicks * csTickMs:F0}ms delete={summaryDeleteObjects}/{summaryDeleteTicks * csTickMs:F0}ms/cs{summaryDeleteCsTicks * csTickMs:F0}ms"
+                    : "") +
+                $" alloc={summaryAllocated / (1024.0 * 1024.0):F0}MB");
             lastSummaryUsec = now;
             summaryFrames = summaryLongFrames = summaryCompileFrames = summaryPipelines = summaryWorstUsec = 0;
             summaryLongProc = summaryLongDraw = summaryLongOther = summaryLongPhys = 0;
@@ -365,7 +389,8 @@ internal static class PipelineStallLog
             summaryJitMs = summaryAllJitMs = summaryGcMs = 0;
             summaryGcs = 0;
             summaryPublishes = summaryPublishTicks = summaryPublishBytes = summaryMaps = summaryMapTicks = 0;
-            summaryCompileTicks = summaryEeTicks = 0;
+            summaryCsTicks = summaryDeleteTicks = summaryDeleteCsTicks = summaryDeleteObjects = 0;
+            summaryAllocated = 0;
         }
     }
 
@@ -393,6 +418,8 @@ internal static class PipelineStallLog
         };
         ReadJitStats(ref snap);
         ReadJitSplit(ref snap);
+        ReadCsStats(ref snap);
+        snap.Allocated = GC.GetTotalAllocatedBytes(false);
         return snap;
     }
 
@@ -438,50 +465,49 @@ internal static class PipelineStallLog
             Add($"t={Seconds(Time.GetTicksUsec())} JIT split unavailable: {ex.GetType().Name}: {ex.Message}");
             return;
         }
-        splitTickMs = 1000.0 / SplitValues[0];
-        snap.CompileTicks = SplitValues[6];
-        snap.EeTicks = SplitValues[7];
     }
 
-    // Writes the callbacks with the most time since the previous summary.
-    private static void AddTopCallbacks(ulong now)
+    private static void ReadCsStats(ref Snapshot snap)
     {
-        if (!splitAvailable)
+        if (!csAvailable)
             return;
         try
         {
-            if (apiNames == null)
-            {
-                int count = Bootstrap.JitEeApis(null, null);
-                apiNames = new string[count];
-                for (int i = 0; i < count; i++)
-                    apiNames[i] = Bootstrap.JitEeApiName(i) ?? $"api{i}";
-                apiCalls = new ulong[count];
-                apiTicks = new ulong[count];
-                lastApiCalls = new ulong[count];
-                lastApiTicks = new ulong[count];
-            }
-            Bootstrap.JitEeApis(apiCalls, apiTicks);
-            var order = new List<int>();
-            for (int i = 0; i < apiNames.Length; i++)
-                if (apiTicks![i] > lastApiTicks![i])
-                    order.Add(i);
-            order.Sort((a, b) => (apiTicks![b] - lastApiTicks![b]).CompareTo(apiTicks![a] - lastApiTicks![a]));
-            var line = new StringBuilder($"t={Seconds(now)} jit-ee top:");
-            for (int k = 0; k < order.Count && k < 10; k++)
-            {
-                int i = order[k];
-                line.Append($" {apiNames[i]}={(apiTicks![i] - lastApiTicks![i]) * splitTickMs:F0}/{apiCalls![i] - lastApiCalls![i]}");
-            }
-            if (order.Count > 0)
-                Add(line.ToString());
-            Array.Copy(apiCalls!, lastApiCalls!, apiCalls!.Length);
-            Array.Copy(apiTicks!, lastApiTicks!, apiTicks!.Length);
+            if (Bootstrap.CsStats(CsValues) < CsValues.Length || CsValues[0] == 0)
+                throw new InvalidOperationException("short result");
         }
         catch (Exception ex)
         {
-            splitAvailable = false;
-            Add($"t={Seconds(now)} JIT callback list unavailable: {ex.GetType().Name}: {ex.Message}");
+            csAvailable = false;
+            Add($"t={Seconds(Time.GetTicksUsec())} C# call stats unavailable: {ex.GetType().Name}: {ex.Message}");
+            return;
+        }
+        csTickMs = 1000.0 / CsValues[0];
+        snap.CsTicks = CsValues[1];
+        snap.DeleteObjects = CsValues[4];
+        snap.DeleteTicks = CsValues[5];
+        snap.DeleteCsTicks = CsValues[6];
+    }
+
+    // Ends the C# profile frame: long frames get their top C# entries, then the counts reset.
+    private static void FinishCsFrame(StringBuilder? longLine)
+    {
+        if (!csAvailable)
+            return;
+        try
+        {
+            if (longLine != null)
+            {
+                string top = Bootstrap.CsFrameTop(CsTopBuffer, 8);
+                if (top.Length > 0)
+                    longLine.Append(" cs-top: ").Append(top);
+            }
+            Bootstrap.CsFrameMark();
+        }
+        catch (Exception ex)
+        {
+            csAvailable = false;
+            Add($"t={Seconds(Time.GetTicksUsec())} C# frame profile unavailable: {ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -492,12 +518,7 @@ internal static class PipelineStallLog
             return;
         try
         {
-            object? root = NGame.Instance?.RootSceneContainer?.CurrentScene;
-            NRun? run = root as NRun;
-            object? room = null;
-            if (run != null && roomContainerField?.GetValue(run) is NSceneContainer rooms)
-                room = rooms.CurrentScene;
-            object? screen = run != null ? NCapstoneContainer.Instance?.CurrentCapstoneScreen : null;
+            GameScreens.Current(out object? root, out object? room, out object? screen);
             if (ReferenceEquals(root, lastRoot) && ReferenceEquals(room, lastRoom) && ReferenceEquals(screen, lastScreen))
                 return;
             lastRoot = root;
@@ -512,7 +533,14 @@ internal static class PipelineStallLog
         }
     }
 
-    private static string Name(object? value) => value?.GetType().Name ?? "-";
+    private static string Name(object? value) => GameScreens.Name(value);
+
+    // A line from another component (for example TransitionGc), written only when the log is on.
+    internal static void Note(string text)
+    {
+        if (Enabled)
+            Add($"t={Seconds(Time.GetTicksUsec())} {text}");
+    }
 
     private static void ReadCounts(ulong[] into)
     {

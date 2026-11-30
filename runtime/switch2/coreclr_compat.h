@@ -9,6 +9,8 @@ extern "C" {
 #endif
 
 size_t switch2_get_native_thread_id(void);
+// FlushProcessWriteBuffers for CoreCLR's PAL and GC (coreclr_compat.c).
+void switch2_flush_process_write_buffers(void);
 int switch2_query_jit_mapping(const void *address, void **base, size_t *length);
 void *switch2_get_jit_rw_address(const void *address);
 

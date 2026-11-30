@@ -577,3 +577,85 @@ int msync(void *address, size_t length, int flags)
 
 #include "coreclr_mmap.inc"
 #include "coreclr_pipes.inc"
+
+// FlushProcessWriteBuffers: after it returns, every other thread's earlier stores are visible to
+// the caller and the caller's earlier stores to every other thread. CoreCLR relies on it when it
+// suspends threads for a GC (reading each thread's m_fPreemptiveGCDisabled reliably, publishing
+// g_TrapReturningThreads), when it resumes them, and before deleting call-counting stubs. Linux
+// does it with membarrier() and the fallback with an mprotect() round trip that forces TLB-flush
+// IPIs; neither exists here (mprotect is a no-op stub), so both were silently skipped. On ARM64,
+// whose cores reorder stores, a GC could then treat a thread that had just entered cooperative
+// mode as preemptive and move objects under it.
+//
+// Barriers act per core, not per thread. One helper thread is pinned to each core the process
+// may use, at the highest priority it may use; waking it preempts whatever runs on that core,
+// and its DMB orders all of that core's earlier accesses. The flush returns once every helper
+// has run. Helpers are plain Horizon threads, unknown to the runtime.
+#define SWITCH2_FLUSH_MAX_CORES 4
+static Thread switch2_flush_threads[SWITCH2_FLUSH_MAX_CORES];
+static Semaphore switch2_flush_go[SWITCH2_FLUSH_MAX_CORES];
+static Semaphore switch2_flush_ack;
+static Mutex switch2_flush_lock;
+static int switch2_flush_helpers = -1; // -1: not set up; 0: unavailable
+// The game's crash trail (Godot platform/switch2/crash_trail.h), when linked in.
+void switch2_trail_note(const char *text) __attribute__((weak));
+
+static void switch2_flush_helper(void *arg)
+{
+    Semaphore *go = (Semaphore *)arg;
+    for (;;) {
+        semaphoreWait(go);
+        __asm__ __volatile__("dmb ish" ::: "memory");
+        semaphoreSignal(&switch2_flush_ack);
+    }
+}
+
+static void switch2_flush_setup(void)
+{
+    u64 cores = 0;
+    u64 priorities = 0;
+    switch2_flush_helpers = 0;
+    if (R_FAILED(svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) ||
+        R_FAILED(svcGetInfo(&priorities, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0)) ||
+        cores == 0 || priorities == 0) {
+        fprintf(stderr, "STS2 RUNTIME: FlushProcessWriteBuffers unavailable (no core/priority mask)\n");
+        return;
+    }
+    const int priority = __builtin_ctzll(priorities);
+    semaphoreInit(&switch2_flush_ack, 0);
+    int count = 0;
+    for (int core = 0; core < SWITCH2_FLUSH_MAX_CORES; core++) {
+        if (!(cores & (1ull << core)))
+            continue;
+        semaphoreInit(&switch2_flush_go[count], 0);
+        Result rc = threadCreate(&switch2_flush_threads[count], switch2_flush_helper, &switch2_flush_go[count],
+                                 NULL, 0x4000, priority, core);
+        if (R_SUCCEEDED(rc))
+            rc = threadStart(&switch2_flush_threads[count]);
+        if (R_FAILED(rc)) {
+            fprintf(stderr, "STS2 RUNTIME: flush helper for core %d failed rc=0x%x\n", core, rc);
+            continue;
+        }
+        count++;
+    }
+    switch2_flush_helpers = count;
+    char line[96];
+    snprintf(line, sizeof(line), "flush helpers %d cores=0x%llx prio=%d", count, (unsigned long long)cores, priority);
+    fprintf(stderr, "STS2 RUNTIME: FlushProcessWriteBuffers: %s\n", line);
+    if (switch2_trail_note)
+        switch2_trail_note(line);
+}
+
+void switch2_flush_process_write_buffers(void)
+{
+    mutexLock(&switch2_flush_lock);
+    if (switch2_flush_helpers < 0)
+        switch2_flush_setup();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (int i = 0; i < switch2_flush_helpers; i++)
+        semaphoreSignal(&switch2_flush_go[i]);
+    for (int i = 0; i < switch2_flush_helpers; i++)
+        semaphoreWait(&switch2_flush_ack);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    mutexUnlock(&switch2_flush_lock);
+}
