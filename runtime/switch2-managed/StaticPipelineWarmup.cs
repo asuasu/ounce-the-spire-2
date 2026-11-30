@@ -17,11 +17,10 @@ namespace Switch2Compat;
 
 internal static class StaticPipelineWarmup
 {
-    private const int FormatVersion = 1;
+    // 2: each canvas material is also drawn as a nine-patch, a polygon and a line.
+    private const int FormatVersion = 2;
     private const string ManifestPath = "user://static_pipeline_warmup_v1.manifest";
     private const string PackPath = "/switch/sts2/Slay the Spire 2.pck";
-    private const string PipelineCacheChunkSetting = "rendering/rendering_device/pipeline_cache/save_chunk_size_mb";
-    private const float SuppressedChunkSize = 1048576.0f;
     private static readonly HashSet<ulong> SeenMaterials = new();
     private static Assembly? gameAssembly;
     private static MethodInfo? unhandledInput;
@@ -53,6 +52,8 @@ internal static class StaticPipelineWarmup
 
     private static async Task LoadCommonAndWarmup()
     {
+        // The first point after bootstrap where Godot APIs are usable.
+        PipelineStallLog.Initialize();
         try
         {
             Type preload = gameAssembly!.GetType("MegaCrit.Sts2.Core.Assets.PreloadManager")!;
@@ -183,17 +184,13 @@ internal static class StaticPipelineWarmup
         }
 
         tree = (SceneTree)Engine.GetMainLoop();
+        PipelineStallLog.Suspend(true, "static pipeline warm-up");
         SuppressControllerInput();
         SuppressDeckNotification();
         SuppressMapNotification();
         CreateOverlay();
-        // Each periodic PSO save serializes the whole cache and writes it to SD on the only
-        // worker thread while holding the rendering device lock. Suppress them during the scan;
-        // restoring the normal interval afterwards triggers one save of the complete cache.
-        float previousChunkSize = (float)ProjectSettings.GetSetting(PipelineCacheChunkSetting, 3.0f);
-        if (previousChunkSize <= 0.0f || previousChunkSize >= SuppressedChunkSize)
-            previousChunkSize = 3.0f;
-        ProjectSettings.SetSetting(PipelineCacheChunkSetting, SuppressedChunkSize);
+        // The engine saves the PSO cache only at safe points, not while pipelines are created.
+        // The end of the scan is one: ask for a save of the complete cache then.
         try
         {
             CreateViewport();
@@ -257,9 +254,10 @@ internal static class StaticPipelineWarmup
         }
         finally
         {
-            ProjectSettings.SetSetting(PipelineCacheChunkSetting, previousChunkSize);
-            Console.WriteLine($"STS2 WARMUP: PSO save interval restored to {(float)ProjectSettings.GetSetting(PipelineCacheChunkSetting, 0.0f)} MiB");
+            Bootstrap.RequestPipelineCacheSave();
+            int drawn = renderedBatches;
             Cleanup();
+            PipelineStallLog.Suspend(false, $"warm-up drew {drawn} materials");
         }
     }
 
@@ -470,7 +468,7 @@ internal static class StaticPipelineWarmup
         renderedBatches++;
         if (traceCurrentResource && renderedBatches % 8 == 0)
             Console.WriteLine($"STS2 WARMUP: trace batch={renderedBatches} node={source?.Name} type={material.GetType().Name} material={material.ResourcePath}");
-        if (warmRoot!.GetChildCount() >= 8)
+        if (warmRoot!.GetChildCount() >= 32)
             await RenderPending();
     }
 
@@ -491,14 +489,7 @@ internal static class StaticPipelineWarmup
         }
         else if (material is CanvasItemMaterial || shaderCode.Contains("shader_type canvas_item", StringComparison.Ordinal) || shaderCode.Length == 0)
         {
-            var rectangle = new ColorRect
-            {
-                Material = material,
-                Position = new Vector2(32 + warmRoot!.GetChildCount() * 72, 32),
-                Size = new Vector2(64, 64),
-                Color = Colors.White,
-            };
-            warmRoot.AddChild(rectangle);
+            CreateCanvasTestObjects(material);
         }
         else
         {
@@ -511,14 +502,81 @@ internal static class StaticPipelineWarmup
         }
     }
 
+    // The 2D renderer builds a separate shader for each kind of draw command, and the driver
+    // caches each one separately. Draw every canvas material once per common kind: a rect (quad
+    // variant), a nine-patch, a polygon (attributes variant: Polygon2D, Line2D, meshes, Spine,
+    // particles) and a line (primitive variant). The driver's shader key ignores the target
+    // format, blend and vertex layout, so one draw per kind is enough.
+    private static void CreateCanvasTestObjects(Material material)
+    {
+        // Up to eight materials per batch (32 nodes), side by side.
+        float x = 8 + (warmRoot!.GetChildCount() / 3 % 8) * 76;
+        const float y = 8;
+        warmRoot.AddChild(new ColorRect
+        {
+            Material = material,
+            Position = new Vector2(x, y),
+            Size = new Vector2(32, 32),
+            Color = Colors.White,
+        });
+        warmRoot.AddChild(new NinePatchRect
+        {
+            Material = material,
+            Texture = WhiteTexture(),
+            Position = new Vector2(x + 36, y),
+            Size = new Vector2(32, 32),
+            PatchMarginLeft = 1,
+            PatchMarginTop = 1,
+            PatchMarginRight = 1,
+            PatchMarginBottom = 1,
+        });
+        warmRoot.AddChild(new Polygon2D
+        {
+            Material = material,
+            Position = new Vector2(x, y + 36),
+            Polygon = new[] { new Vector2(0, 0), new Vector2(32, 0), new Vector2(0, 32) },
+            Color = Colors.White,
+        });
+        // A one-pixel line (negative width) is a primitive command, not a polygon. A node would
+        // clear it on its first redraw, so it goes on a canvas item of its own.
+        Rid line = RenderingServer.CanvasItemCreate();
+        RenderingServer.CanvasItemSetParent(line, viewport!.FindWorld2D().Canvas);
+        RenderingServer.CanvasItemSetMaterial(line, material.GetRid());
+        RenderingServer.CanvasItemAddLine(line, new Vector2(x + 36, y + 36), new Vector2(x + 68, y + 68), Colors.White, -1.0f);
+        lineItems.Add(line);
+    }
+
+    private static readonly List<Rid> lineItems = new();
+
+    private static void FreeLineItems()
+    {
+        foreach (Rid line in lineItems)
+            RenderingServer.FreeRid(line);
+        lineItems.Clear();
+    }
+
+    private static ImageTexture? whiteTexture;
+
+    private static ImageTexture WhiteTexture()
+    {
+        if (whiteTexture == null)
+        {
+            Image image = Image.CreateEmpty(4, 4, false, Image.Format.Rgba8);
+            image.Fill(Colors.White);
+            whiteTexture = ImageTexture.CreateFromImage(image);
+        }
+        return whiteTexture;
+    }
+
     private static async Task RenderPending()
     {
-        if (warmRoot!.GetChildCount() == 0)
+        if (warmRoot!.GetChildCount() == 0 && lineItems.Count == 0)
             return;
         await RenderFrame();
         await RenderFrame();
         foreach (Node child in warmRoot.GetChildren())
             child.Free();
+        FreeLineItems();
     }
 
     private static void ReleaseManagedReferences()
@@ -622,6 +680,9 @@ internal static class StaticPipelineWarmup
 
     private static void ReleaseViewport()
     {
+        FreeLineItems();
+        whiteTexture?.Dispose();
+        whiteTexture = null;
         if (viewport != null)
         {
             viewport.GetParent()?.RemoveChild(viewport);

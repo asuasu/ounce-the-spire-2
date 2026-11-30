@@ -67,6 +67,44 @@ void CheckCapacityLocked(CapacityReport *report)
     report->reserved = g_mapper.reserved;
 }
 
+// Cumulative cost of the kaiHEN JIT calls, read by switch2_jit_stats() for the stall log.
+// Ticks are the CPU's system counter (cntpct_el0).
+struct JitStat {
+    uint64_t count;
+    uint64_t ticks;
+    uint64_t bytes;
+    uint64_t maxBytes;
+};
+JitStat g_publishStat;
+JitStat g_mapStat;
+JitStat g_createStat;
+JitStat g_closeStat;
+
+inline uint64_t SystemTick()
+{
+    uint64_t tick;
+    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(tick));
+    return tick;
+}
+
+inline uint64_t SystemTickFrequency()
+{
+    uint64_t frequency;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency;
+}
+
+void RecordStat(JitStat &stat, uint64_t start, uint64_t bytes = 0)
+{
+    const uint64_t ticks = SystemTick() - start;
+    __atomic_fetch_add(&stat.count, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&stat.ticks, ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&stat.bytes, bytes, __ATOMIC_RELAXED);
+    uint64_t seen = __atomic_load_n(&stat.maxBytes, __ATOMIC_RELAXED);
+    while (bytes > seen && !__atomic_compare_exchange_n(&stat.maxBytes, &seen, bytes, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
 Mapping *FindMapping(void *mapperHandle, const void *address, size_t size)
 {
     if (mapperHandle != &g_mapper || !address)
@@ -130,7 +168,9 @@ void *VMToOSInterface::ReserveDoubleMappedMemory(void *mapperHandle, size_t offs
     Mapping *mapping = static_cast<Mapping *>(calloc(1, sizeof(*mapping)));
     if (!mapping)
         return nullptr;
+    const uint64_t createStart = SystemTick();
     Result createResult = jitCreate(&mapping->jit, size);
+    RecordStat(g_createStat, createStart, size);
     if (R_FAILED(createResult)) {
         size_t count;
         size_t reserved;
@@ -202,13 +242,21 @@ bool VMToOSInterface::ReleaseDoubleMappedMemory(void *mapperHandle, void *pStart
     }
     if (!found)
         return false;
+    const uint64_t closeStart = SystemTick();
     const Result rc = jitClose(&found->jit);
+    RecordStat(g_closeStat, closeStart, size);
     free(found);
     return R_SUCCEEDED(rc);
 }
 
 void *VMToOSInterface::GetRWMapping(void *mapperHandle, void *pStart, size_t offset, size_t size)
 {
+    const uint64_t start = SystemTick();
+    struct Recorder {
+        uint64_t start;
+        size_t size;
+        ~Recorder() { RecordStat(g_mapStat, start, size); }
+    } recorder{start, size};
     Mapping *mapping = FindMapping(mapperHandle, pStart, size);
     if (!mapping || mapping->offset > offset || offset - mapping->offset > mapping->jit.size)
         return nullptr;
@@ -223,6 +271,12 @@ void *VMToOSInterface::GetRWMapping(void *mapperHandle, void *pStart, size_t off
 
 bool VMToOSInterface::ReleaseRWMapping(void *pStart, size_t size)
 {
+    const uint64_t start = SystemTick();
+    struct Recorder {
+        uint64_t start;
+        size_t size;
+        ~Recorder() { RecordStat(g_publishStat, start, size); }
+    } recorder{start, size};
     Mapping *mapping = FindMapping(&g_mapper, pStart, size);
     if (!mapping)
         return false;
@@ -265,4 +319,33 @@ extern "C" int switch2_query_jit_mapping(const void *address, void **base, size_
         }
     }
     return 0;
+}
+
+// Fills out[0..count) with cumulative kaiHEN JIT costs since start:
+//   0 tick frequency (Hz)
+//   1..4  publish (ReleaseRWMapping: RO copy of staged bytes, cache maintenance): count, ticks, bytes, largest
+//   5..8  map (GetRWMapping): count, ticks, bytes, largest
+//   9..12 create (jitCreate of a new reservation): count, ticks, bytes, largest
+//   13..16 close (jitClose): count, ticks, bytes, largest
+//   17 live mappings
+// Returns the number of values written.
+extern "C" int switch2_jit_stats(uint64_t *out, int count)
+{
+    const JitStat *stats[] = { &g_publishStat, &g_mapStat, &g_createStat, &g_closeStat };
+    uint64_t values[18];
+    values[0] = SystemTickFrequency();
+    for (int i = 0; i < 4; i++) {
+        values[1 + i * 4] = __atomic_load_n(&stats[i]->count, __ATOMIC_RELAXED);
+        values[2 + i * 4] = __atomic_load_n(&stats[i]->ticks, __ATOMIC_RELAXED);
+        values[3 + i * 4] = __atomic_load_n(&stats[i]->bytes, __ATOMIC_RELAXED);
+        values[4 + i * 4] = __atomic_load_n(&stats[i]->maxBytes, __ATOMIC_RELAXED);
+    }
+    {
+        MapperLock lock;
+        values[17] = g_mapper.count;
+    }
+    int written = 0;
+    for (; out && written < count && written < 18; written++)
+        out[written] = values[written];
+    return written;
 }

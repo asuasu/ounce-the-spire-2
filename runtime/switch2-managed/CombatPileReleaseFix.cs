@@ -95,7 +95,7 @@ internal static class CombatPileReleaseFix
                 }
                 return;
             }
-            NThoughtBubbleVfx child = NThoughtBubbleVfx.Create(message.GetFormattedText(), player.Creature, 2.0);
+            NThoughtBubbleVfx? child = NThoughtBubbleVfx.Create(message.GetFormattedText(), player.Creature, 2.0);
             NCombatRoom.Instance?.CombatVfxContainer.AddChildSafely(child);
         }
         else if (NCapstoneContainer.Instance?.CurrentCapstoneScreen is NCardPileScreen screen && screen.Pile == cardPile)

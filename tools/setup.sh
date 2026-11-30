@@ -33,8 +33,8 @@ fetch_repo() {
 }
 
 fetch_repo ounce-devkit https://github.com/ouncebrew/ounce-devkit.git 5e957599bd498643d82e5470aec80da67a12685d
-fetch_repo godot https://github.com/asuasu/godot-ounce.git 2c742a2eb664a697196fbcc6c328552dfb4b5abd
-fetch_repo dotnet-runtime https://github.com/asuasu/dotnet-runtime-ounce.git 10715c9cfec54cbb430a3d4811e31571bb14cd27
+fetch_repo godot https://github.com/asuasu/godot-ounce.git 6486d3e81e23b127e6cc0cf1ae34e78e8fc1d404
+fetch_repo dotnet-runtime https://github.com/asuasu/dotnet-runtime-ounce.git fa9db0ffa7435ab38c782f62c63b59c7daec4b59
 if [ "$(git -C "$WORK/dotnet-runtime" config --get core.sparseCheckout || true)" = "true" ]; then
     git -C "$WORK/dotnet-runtime" sparse-checkout add src/native/inc
 fi
