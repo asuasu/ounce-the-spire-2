@@ -70,6 +70,8 @@ internal static class StaticPipelineWarmup
         // Redirects a GodotSharp method, whose class constructor calls into the engine: not
         // possible from the bootstrap.
         CharFxEnvCache.Initialize();
+        DailyTimeFix.Initialize();
+        ThreadPoolWarmup.Start();
         try
         {
             Type preload = gameAssembly!.GetType("MegaCrit.Sts2.Core.Assets.PreloadManager")!;
