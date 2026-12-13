@@ -28,11 +28,13 @@ internal static class TransitionGc
         if (tree == null)
             return;
         allocatedAtLastCollect = GC.GetTotalAllocatedBytes(false);
+        FtueInputGuard.Initialize();
         tree.ProcessFrame += OnProcessFrame;
     }
 
     private static void OnProcessFrame()
     {
+        FtueInputGuard.Update();
         if (broken)
             return;
         object? root, room, screen;
